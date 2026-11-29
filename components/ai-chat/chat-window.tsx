@@ -53,7 +53,7 @@ export function ChatWindow({
               FIXKUB AI Assistant
             </h2>
             <p className="mt-1 text-[11px] text-primary-foreground/80">
-              ผู้ช่วยแนะนำการใช้งานระบบ
+              ผู้ช่วยแนะนำระบบ
             </p>
           </div>
         </div>
