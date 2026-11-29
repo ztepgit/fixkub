@@ -1,3 +1,4 @@
+//app/components/ai-chat/floating-chat-widget.tsx
 "use client";
 
 import { useState } from "react";
@@ -12,7 +13,7 @@ const WELCOME_MESSAGE: UiChatMessage = {
   id: "welcome",
   role: "assistant",
   content:
-    "สวัสดีครับ ผมคือ FIXKUB AI Assistant ยินดีช่วยแนะนำวิธีใช้งานระบบจัดการคิวซ่อม FIXKUB.NET สอบถามได้เลยครับ",
+    "สวัสดีครับ ผมคือ AI Assistant ผู้ช่วยของคุณ สอบถามได้เลยครับ",
 };
 
 export function FloatingChatWidget() {
@@ -97,18 +98,28 @@ export function FloatingChatWidget() {
         />
       )}
 
-      {/* Floating Toggle Button (อยู่เหนือ Footer และ Cookie Banner) */}
+
+      {/* Floating AI Assistant Bar */}
       <div className="fixed bottom-5 right-5 z-40">
         <Button
           type="button"
-          size="icon"
           onClick={() => setIsOpen((prev) => !prev)}
           aria-label="เปิดผู้ช่วย FIXKUB AI Assistant"
-          className="h-12 w-12 rounded-full shadow-lg transition-transform hover:scale-105"
+          className="h-14 w-auto min-w-[220px] rounded-xl bg-slate-950 px-5 text-white shadow-xl border border-slate-700 hover:bg-slate-800 hover:scale-[1.02] transition-all"
         >
-          <Bot className="h-6 w-6" />
+          <Bot className="mr-3 h-6 w-6 shrink-0" />
+
+          <span className="flex flex-col items-start">
+            <span className="text-sm font-semibold">
+              FIXKUB AI Assistant
+            </span>
+            <span className="text-xs font-normal text-slate-400">
+              สอบถามข้อมูลได้ที่นี่
+            </span>
+          </span>
         </Button>
       </div>
+
     </>
   );
 }
