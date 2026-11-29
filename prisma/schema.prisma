@@ -350,7 +350,7 @@ model AiKnowledgeChunk {
 
   document AiKnowledgeDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
 
-  @@index([documentId])
+  @@unique([documentId, chunkIndex])
 }
 
 

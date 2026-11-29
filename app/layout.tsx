@@ -7,6 +7,7 @@ import './globals.css'
 import { ThemeProvider } from "@/components/theme-provider" // 🌟 1. นำเข้า ThemeProvider ของเรา
 import { Inter, Noto_Sans_Thai } from "next/font/google"
 import { CookieBanner } from '@/components/cookie-banner'
+import { FloatingChatWidget } from '@/components/ai-chat/floating-chat-widget'
 
 const _geistMono = Geist_Mono({ subsets: ["latin"] });
 
@@ -61,6 +62,7 @@ export default function RootLayout({
             {children}
             <Toaster />
             <CookieBanner />
+            <FloatingChatWidget />
           </Providers>
         </ThemeProvider>
 
