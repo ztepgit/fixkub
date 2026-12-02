@@ -53,6 +53,9 @@ import { useJobStore } from "@/store/useJobStore" // เก็บเฉพาะ
 import { useShopStore } from "@/store/useShopStore" // ดึง shopId
 import { useJobSync } from "@/hooks/useJobSync" // ตัวจัดการ Realtime
 import { normalizeQueueRef } from "@/lib/parse-queue" // ฟังก์ชัน Normalize รหัสคิว
+import { useEffect, useRef } from "react"
+
+
 
 type CancelReason = "NO_SHOW" | "CUSTOMER_CANCEL" | "UNREPAIRABLE" | "NO_PARTS" | "UNCONTACTABLE"
 
@@ -159,6 +162,82 @@ export function QueueBoard() {
   // 🌟 State สำหรับการค้นหาในกระดานหลัก
   const [boardSearchQuery, setBoardSearchQuery] = useState("")
 
+  // 🌟 โครงสร้างติดตามสถานะการย้าย Column ราย Card
+  type PendingTransition = {
+    fromStatus: RepairJob["status"]
+    toStatus: RepairJob["status"]
+    serverConfirmed: boolean
+    refetchSettled: boolean
+  }
+
+  const [pendingTransitions, setPendingTransitions] = useState<Record<string, PendingTransition>>({})
+  const pendingTransitionsRef = useRef<Record<string, PendingTransition>>({})
+
+  // อัปเดตทั้ง Ref (อ่านค่าล่าสุดได้ทันทีใน Async Callbacks) และ State (Trigger Re-render)
+  const updatePendingTransitions = (
+    updater: (prev: Record<string, PendingTransition>) => Record<string, PendingTransition>
+  ) => {
+    const next = updater(pendingTransitionsRef.current)
+    pendingTransitionsRef.current = next
+    setPendingTransitions(next)
+  }
+
+  // Helper ตรวจสอบว่า Card ใบนี้กำลังถูก Lock ระหว่างเปลี่ยนสถานะหรือไม่
+  const isJobLocked = (job: RepairJob) => {
+    return Boolean(pendingTransitions[job.id]) || Boolean(job._isOptimistic)
+  }
+
+  // 🌟 ตรวจสอบสถานะจริงใน allJobs เพื่อกันข้อมูลเก่าจาก Realtime/Refetch ทับ และปลด Lock เมื่อย้าย Column สำเร็จแล้วเท่านั้น
+  useEffect(() => {
+    const entries = Object.entries(pendingTransitionsRef.current)
+    if (entries.length === 0) return
+
+    const qKey = queryKeys.queues.list(shopId)
+    const staleJobsToRepair = new Map<string, RepairJob["status"]>()
+    const jobIdsToUnlock: string[] = []
+
+    for (const [jobId, transition] of entries) {
+      const currentJob = allJobs.find((j) => j.id === jobId)
+
+      // 1. ป้องกัน Realtime หรือ Refetch เก่าส่ง fromStatus กลับมาทับหลัง Server ยืนยัน toStatus ไปแล้ว
+      if (transition.serverConfirmed && currentJob && currentJob.status === transition.fromStatus) {
+        staleJobsToRepair.set(jobId, transition.toStatus)
+        continue
+      }
+
+      // 2. ปลด Lock เฉพาะเมื่อ Server ยืนยัน + Refetch เสร็จสิ้น + Card ย้ายออกจาก Column เดิม (status === toStatus) แล้ว
+      const hasMovedOutOfOldColumn =
+        !currentJob ||
+        (currentJob.status !== transition.fromStatus && currentJob.status === transition.toStatus)
+
+      if (transition.serverConfirmed && transition.refetchSettled && hasMovedOutOfOldColumn) {
+        jobIdsToUnlock.push(jobId)
+      }
+    }
+
+    if (staleJobsToRepair.size > 0) {
+      queryClient.setQueryData(qKey, (old: RepairJob[] | undefined) => {
+        if (!old) return []
+        return old.map((job) => {
+          const confirmedStatus = staleJobsToRepair.get(job.id)
+          return confirmedStatus
+            ? { ...job, status: confirmedStatus, _isOptimistic: false }
+            : job
+        })
+      })
+    }
+
+    if (jobIdsToUnlock.length > 0) {
+      updatePendingTransitions((prev) => {
+        const next = { ...prev }
+        for (const id of jobIdsToUnlock) {
+          delete next[id]
+        }
+        return next
+      })
+    }
+  }, [allJobs, pendingTransitions, queryClient, shopId])
+
   // 🌟 State สำหรับ Global Search (ดึงจากฐานข้อมูลทั้งหมด)
   const [isSearchSheetOpen, setIsSearchSheetOpen] = useState(false)
   const [globalSearchQuery, setGlobalSearchQuery] = useState("")
@@ -212,10 +291,10 @@ export function QueueBoard() {
   const filteredActiveJobs = useMemo(() => activeJobs.filter((job) => {
     if (!boardSearchQuery) return true;
     const term = normalizeQueueRef(boardSearchQuery).toLowerCase();
-    return (job.phoneNumber || job.phone || "").includes(term) || 
-           (job.customerName || "").toLowerCase().includes(term) || 
-           (job.deviceModel || "").toLowerCase().includes(term) || 
-           (job.jobRef || "").toLowerCase().includes(term);
+    return (job.phoneNumber || job.phone || "").includes(term) ||
+      (job.customerName || "").toLowerCase().includes(term) ||
+      (job.deviceModel || "").toLowerCase().includes(term) ||
+      (job.jobRef || "").toLowerCase().includes(term);
   }), [activeJobs, boardSearchQuery]);
 
   const filteredArchivedJobs = useMemo(() => archivedJobs.filter((job) => {
@@ -251,57 +330,162 @@ export function QueueBoard() {
   const jobToDeleteData = useMemo(() => findJobAcrossStores(jobToDelete), [allJobs, globalSearchResults, jobToDelete]);
   const jobToWarrantyData = useMemo(() => findJobAcrossStores(jobToWarranty), [allJobs, globalSearchResults, jobToWarranty]);
 
-  // 🌟 5. Server-first UI Update
+  // 🌟 5. Server-first UI Update (Per-Card Lock & Per-Job Rollback)
   const updateJobMutation = useMutation({
-    mutationFn: async ({ id, status, data }: { id: string, status: string, data?: any }) => {
+    mutationFn: async ({
+      id,
+      status,
+      data,
+    }: {
+      id: string
+      status: RepairJob["status"]
+      data?: any
+    }) => {
       const res = await updateQueueStatus(id, status, data)
       if (!res.success) throw new Error(res.error || "Update failed")
-      return res.data 
+      return res.data
     },
     onMutate: async (updatedJob) => {
       const qKey = queryKeys.queues.list(shopId)
-      
-      // Cancel query เพื่อไม่ให้ข้อมูลที่วิ่งอยู่มากวน
+
+      // Cancel query ที่กำลังวิ่งอยู่เพื่อลดโอกาสที่ข้อมูลเก่าจะวิ่งสวนกลับมา
       await queryClient.cancelQueries({ queryKey: qKey })
 
-      // เก็บของเก่าไว้ Rollback
-      const previousJobs = queryClient.getQueryData<RepairJob[]>(qKey)
+      const currentJobs = queryClient.getQueryData<RepairJob[]>(qKey)
+      const previousJob = currentJobs?.find((j) => j.id === updatedJob.id)
 
-      // 🌟 Optimistic Loading State Only: ห้ามแก้ status ห้ามย้าย Card ให้ใส่แค่ flag _isOptimistic
-      queryClient.setQueryData(qKey, (old: RepairJob[]) => {
+      // บันทึก Transition เฉพาะกรณีเปลี่ยนสถานะ (ไม่ล็อกค้างกรณีแก้ไขรายละเอียดใน QueueDetailDialog)
+      if (previousJob && previousJob.status !== updatedJob.status) {
+        updatePendingTransitions((prev) => ({
+          ...prev,
+          [updatedJob.id]: {
+            fromStatus: previousJob.status,
+            toStatus: updatedJob.status,
+            serverConfirmed: false,
+            refetchSettled: false,
+          },
+        }))
+      }
+
+      // ใส่ป้าย _isOptimistic เฉพาะใบที่ถูกกด โดยไม่ย้าย status ใน Cache ก่อน Server ยืนยัน
+      queryClient.setQueryData(qKey, (old: RepairJob[] | undefined) => {
         if (!old) return []
-        return old.map((job) => 
-          job.id === updatedJob.id 
-            ? { 
-                ...job, 
-                _isOptimistic: true // 👈 ใส่แค่ป้ายว่ากำลังโหลด
-              } 
+        return old.map((job) =>
+          job.id === updatedJob.id
+            ? { ...job, _isOptimistic: true }
             : job
         )
       })
 
-      return { previousJobs, qKey }
+      return { previousJob, fromStatus: previousJob?.status, qKey }
     },
-    onSuccess: (serverData, variables, context) => {
-      // 🌟 ปล่อยให้ Realtime / Invalidated Query เป็นตัวจัดการย้าย Card เองตามธรรมชาติ
+    onSuccess: (serverData, variables) => {
+      const qKey = queryKeys.queues.list(shopId)
+
+      // 1. ยืนยันว่า Server บันทึกสำเร็จแล้ว (แต่ยังไม่ปลด Lock จนกว่า Refetch จะเสร็จและ Card ย้าย Column)
+      if (pendingTransitionsRef.current[variables.id]) {
+        updatePendingTransitions((prev) => {
+          const current = prev[variables.id]
+          if (!current) return prev
+          return {
+            ...prev,
+            [variables.id]: {
+              ...current,
+              serverConfirmed: true,
+            },
+          }
+        })
+      }
+
+      // 2. อัปเดตเฉพาะ Job ID นี้ใน Cache ด้วยข้อมูลจาก Server เพื่อให้ Card ย้ายไป Column ใหม่ทันที
+      queryClient.setQueryData(qKey, (old: RepairJob[] | undefined) => {
+        if (!old) return []
+        return old.map((job) => {
+          if (job.id !== variables.id) return job
+          const patch =
+            serverData && typeof serverData === "object"
+              ? (serverData as Partial<RepairJob>)
+              : { status: variables.status }
+          return {
+            ...job,
+            ...patch,
+            _isOptimistic: false,
+          }
+        })
+      })
     },
     onError: (err, variables, context) => {
-      if (context?.previousJobs) {
-        queryClient.setQueryData(context.qKey, context.previousJobs)
+      // 🌟 Rollback เฉพาะ Job ID ที่เกิด Error เท่านั้น ไม่เขียนทับ Card ใบอื่นที่กำลังทำงานพร้อมกัน
+      if (context?.qKey) {
+        queryClient.setQueryData(context.qKey, (old: RepairJob[] | undefined) => {
+          if (!old) return []
+          return old.map((job) => {
+            if (job.id !== variables.id) return job
+            if (context.previousJob) {
+              return { ...context.previousJob, _isOptimistic: false }
+            }
+            return {
+              ...job,
+              ...(context.fromStatus ? { status: context.fromStatus } : {}),
+              _isOptimistic: false,
+            }
+          })
+        })
       }
-      toast({ title: "❌ เกิดข้อผิดพลาด", description: "บันทึกข้อมูลไม่สำเร็จ", variant: "destructive" })
+
+      // ปลด Lock เฉพาะใบที่ Error เพื่อให้กดลองใหม่ได้ทันที
+      if (pendingTransitionsRef.current[variables.id]) {
+        updatePendingTransitions((prev) => {
+          const next = { ...prev }
+          delete next[variables.id]
+          return next
+        })
+      }
+
+      toast({
+        title: "❌ เกิดข้อผิดพลาด",
+        description: "บันทึกข้อมูลไม่สำเร็จ",
+        variant: "destructive",
+      })
     },
-    onSettled: (data, error, variables, context) => {
-      // ให้ TanStack Query ดึงข้อมูลใหม่จาก Server เพื่อเป็น Source of Truth สำหรับย้าย Card
-      queryClient.invalidateQueries({ queryKey: queryKeys.queues.list(shopId) })
-      // อัปเดตสถิติด้วย
-      queryClient.invalidateQueries({ queryKey: queryKeys.reports.stats(shopId) })
-    }
+    onSettled: async (data, error, variables) => {
+      // รอให้ Refetch ข้อมูล Queue เสร็จสมบูรณ์ก่อนอนุญาตให้ปลด Lock
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.queues.list(shopId),
+      })
+
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.reports.stats(shopId),
+      })
+
+      // ทำเครื่องหมายว่า Refetch รอบนี้เสร็จสิ้นแล้วสำหรับ Job ID นี้ (useEffect จะตรวจสอบและปลด Lock ต่อ)
+      if (!error && pendingTransitionsRef.current[variables.id]) {
+        updatePendingTransitions((prev) => {
+          const current = prev[variables.id]
+          if (!current) return prev
+          return {
+            ...prev,
+            [variables.id]: {
+              ...current,
+              refetchSettled: true,
+            },
+          }
+        })
+      }
+    },
   })
 
   // --- Functions ---
-  const moveJob = (jobId: string, currentStatus: string) => {
-    const statusFlow: Record<string, string> = { "PENDING": "WAITING", "WAITING": "PROCESSING", "PROCESSING": "REPAIRED", "REPAIRED": "COMPLETED" }
+  const moveJob = (jobId: string, currentStatus: RepairJob["status"]) => {
+    // ป้องกันการส่ง Mutation ซ้ำซ้อนหาก Job ใบนี้กำลังเปลี่ยนสถานะอยู่
+    if (pendingTransitionsRef.current[jobId]) return
+
+    const statusFlow: Partial<Record<RepairJob["status"], RepairJob["status"]>> = {
+      PENDING: "WAITING",
+      WAITING: "PROCESSING",
+      PROCESSING: "REPAIRED",
+      REPAIRED: "COMPLETED",
+    }
     const nextStatus = statusFlow[currentStatus]
     if (!nextStatus) return
 
@@ -438,7 +622,7 @@ export function QueueBoard() {
             <h2 className="text-2xl font-bold text-slate-800 dark:text-slate-100 tracking-tight">กระดานคิว</h2>
             <p className="text-sm text-slate-500 dark:text-slate-400">อัปเดตสถานะได้ง่ายๆ</p>
           </div>
-          
+
           {/* 🌟 Search Bar สำหรับคิวหลัก */}
           <div className="w-full sm:max-w-xs md:max-w-sm relative flex-1">
             <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-slate-400 dark:text-slate-500" />
@@ -463,7 +647,7 @@ export function QueueBoard() {
                 <div className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 p-6 text-center shrink-0">
                   <h2 className="text-xl font-bold text-slate-800 dark:text-slate-100 mb-1">ค้นหาประวัติงานซ่อมทั้งหมด</h2>
                   <p className="text-sm text-slate-500 dark:text-slate-400">กรอกเบอร์โทรศัพท์, รหัสคิว, หรือชื่อลูกค้า</p>
-                  
+
                   <form onSubmit={handleGlobalSearch} className="flex gap-2 mt-4">
                     <Input
                       placeholder="เช่น 0812345678, Q-XXXX, ชื่อเล่น"
@@ -492,7 +676,7 @@ export function QueueBoard() {
                     // 🌟 Determine location
                     let locationText = "อยู่บนกระดานคิวหลัก"
                     let locationClass = "bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-400 border-none"
-                    
+
                     if (job.status === "ARCHIVED") {
                       locationText = "อยู่ในคลังดอง"
                       locationClass = "bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-400 border-none"
@@ -511,7 +695,7 @@ export function QueueBoard() {
                             <Badge variant="outline" className="bg-slate-700/50 text-slate-200 border-slate-600">
                               {job.jobRef || "รอรันเลขบิล"}
                             </Badge>
-                            
+
                             <Badge variant="outline" className={locationClass}>{locationText}</Badge>
                           </div>
 
@@ -604,19 +788,19 @@ export function QueueBoard() {
                             <div className="bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-400 p-3 rounded-lg text-sm inline-block">
                               สาเหตุ: {
                                 job.cancelReason === "NO_SHOW" ? "ไม่นำเครื่องมาส่งตามนัด" :
-                                job.cancelReason === "UNREPAIRABLE" ? "ซ่อมไม่ได้/ไม่คุ้ม" :
-                                job.cancelReason === "NO_PARTS" ? "ไม่มีอะไหล่" :
-                                job.cancelReason === "CUSTOMER_CANCEL" ? "ลูกค้ายกเลิก" :
-                                job.cancelReason === "UNCONTACTABLE" ? "ติดต่อไม่ได้" :
-                                "ยกเลิกโดยร้าน"
+                                  job.cancelReason === "UNREPAIRABLE" ? "ซ่อมไม่ได้/ไม่คุ้ม" :
+                                    job.cancelReason === "NO_PARTS" ? "ไม่มีอะไหล่" :
+                                      job.cancelReason === "CUSTOMER_CANCEL" ? "ลูกค้ายกเลิก" :
+                                        job.cancelReason === "UNCONTACTABLE" ? "ติดต่อไม่ได้" :
+                                          "ยกเลิกโดยร้าน"
                               }
                             </div>
                           </CardContent>
                         )}
-                        
+
                         <CardFooter className="p-4 bg-slate-50 dark:bg-slate-950 border-t dark:border-slate-800 flex gap-2">
-                          <Button 
-                            variant="outline" 
+                          <Button
+                            variant="outline"
                             className="w-full flex-1"
                             onClick={() => {
                               setJobToView(job.id);
@@ -1026,131 +1210,138 @@ export function QueueBoard() {
                             {boardSearchQuery ? "ไม่พบข้อมูลที่ค้นหา" : "ไม่มีงานในสถานะนี้"}
                           </div>
                         ) : (
-                          columnJobs.map((job: RepairJob) => (
-                            // 🌟 ปรับ Card ให้สีซีด (opacity-50 และมี pointer-events-none กันกดรัวๆ) เมื่อสถานะคือ _isOptimistic
-                            <Card key={job.id} className={`shadow-sm border-slate-200 dark:border-slate-700 dark:bg-slate-900 hover:border-emerald-300 dark:hover:border-emerald-700/50 transition-all duration-300 cursor-default relative group ${job._isOptimistic ? "opacity-50 pointer-events-none scale-[0.98]" : ""}`}>
-                              {/* 🌟 ไอคอนแสดงสถานะกำลังโหลดตอน Optimistic Update */}
-                              {job._isOptimistic && (
-                                <div className="absolute inset-0 z-10 flex items-center justify-center">
-                                  <Loader2 className="w-8 h-8 text-slate-400 animate-spin" />
-                                </div>
-                              )}
-                              
-                              <CardHeader className="p-3 pb-2 flex flex-row items-start justify-between space-y-0">
-                                <div>
-                                  <div className="flex items-center gap-2 mb-1">
-                                    <Badge variant="outline" className={`text-white border-transparent ${col.badgeColor}`}>
-                                      {job.jobRef}
-                                    </Badge>
+                          columnJobs.map((job: RepairJob) => {
+                            const locked = isJobLocked(job)
 
-                                    {job.images && job.images.length > 0 && (
-                                      <div
-                                        className="flex items-center gap-1 text-[10px] bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 px-1.5 py-0.5 rounded cursor-pointer hover:bg-slate-200 transition-colors border border-slate-200 dark:border-slate-700"
-                                        onClick={(e) => { e.stopPropagation(); setGalleryJob(job); }}
-                                      >
-                                        <ImageIcon className="w-3 h-3" />
-                                        <span className="font-semibold">{job.images.length}</span>
+                            return (
+                              <Card
+                                key={job.id}
+                                className={`shadow-sm border-slate-200 dark:border-slate-700 dark:bg-slate-900 hover:border-emerald-300 dark:hover:border-emerald-700/50 transition-all duration-300 cursor-default relative group ${locked ? "opacity-50 pointer-events-none select-none scale-[0.98]" : ""
+                                  }`}
+                              >
+                                {locked && (
+                                  <div className="absolute inset-0 z-10 flex items-center justify-center">
+                                    <Loader2 className="w-8 h-8 text-slate-400 animate-spin" />
+                                  </div>
+                                )}
+
+                                <CardHeader className="p-3 pb-2 flex flex-row items-start justify-between space-y-0">
+                                  <div>
+                                    <div className="flex items-center gap-2 mb-1">
+                                      <Badge variant="outline" className={`text-white border-transparent ${col.badgeColor}`}>
+                                        {job.jobRef}
+                                      </Badge>
+
+                                      {job.images && job.images.length > 0 && (
+                                        <div
+                                          className="flex items-center gap-1 text-[10px] bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 px-1.5 py-0.5 rounded cursor-pointer hover:bg-slate-200 transition-colors border border-slate-200 dark:border-slate-700"
+                                          onClick={(e) => { e.stopPropagation(); setGalleryJob(job); }}
+                                        >
+                                          <ImageIcon className="w-3 h-3" />
+                                          <span className="font-semibold">{job.images.length}</span>
+                                        </div>
+                                      )}
+                                    </div>
+
+                                    <CardTitle className="text-sm font-bold flex items-center gap-1.5 text-slate-800 dark:text-slate-200">
+                                      <Smartphone className="h-4 w-4 text-emerald-600 dark:text-emerald-500 shrink-0" />
+                                      <span className="truncate">
+                                        {job.deviceModel} {job.deviceColor && <span className="text-xs font-normal text-slate-500 dark:text-slate-400">(สี{job.deviceColor})</span>}
+                                      </span>
+                                    </CardTitle>
+                                  </div>
+
+                                  <DropdownMenu>
+                                    <Tooltip>
+                                      <TooltipTrigger asChild>
+                                        <div>
+                                          <DropdownMenuTrigger asChild>
+                                            <Button variant="ghost" size="icon" className="h-6 w-6 text-slate-400 dark:text-slate-500 -mr-2 -mt-2 opacity-100 group-hover:opacity-100 transition-opacity hover:bg-slate-100 dark:hover:bg-slate-800">
+                                              <MoreHorizontal className="h-4 w-4" />
+                                            </Button>
+                                          </DropdownMenuTrigger>
+                                        </div>
+                                      </TooltipTrigger>
+                                      <TooltipContent side="top">
+                                        <p>เมนูช่วยเหลือ</p>
+                                      </TooltipContent>
+                                    </Tooltip>
+                                    <DropdownMenuContent align="end" className="w-52 dark:bg-slate-900 dark:border-slate-800">
+                                      <DropdownMenuItem className="cursor-pointer dark:text-slate-300 dark:focus:bg-slate-800" onClick={() => setJobToView(job.id)}>
+                                        <ClipboardList className="mr-2 h-4 w-4 text-blue-600 dark:text-blue-400" />
+                                        รายละเอียด / ประเมินราคา
+                                      </DropdownMenuItem>
+
+                                      {col.id !== "REPAIRED" ? (
+                                        <DropdownMenuItem className="text-rose-600 dark:text-rose-400 focus:bg-rose-50 dark:focus:bg-rose-950/50 focus:text-rose-700 dark:focus:text-rose-300 cursor-pointer" onClick={() => setJobToCancel(job.id)}>
+                                          <XCircle className="mr-2 h-4 w-4" />
+                                          ยกเลิกงาน
+                                        </DropdownMenuItem>
+                                      ) : (
+                                        <DropdownMenuItem className="text-amber-600 dark:text-amber-500 focus:bg-amber-50 dark:focus:bg-amber-950/50 focus:text-amber-700 dark:focus:text-amber-400 cursor-pointer" onClick={() => handleMoveToArchive(job.id)}>
+                                          <Archive className="mr-2 h-4 w-4" />
+                                          เก็บเข้าคลังดอง
+                                        </DropdownMenuItem>
+                                      )}
+                                    </DropdownMenuContent>
+                                  </DropdownMenu>
+                                </CardHeader>
+
+                                <CardContent className="p-3 pt-0 text-sm space-y-2">
+                                  <div className="flex items-center justify-between text-slate-600 dark:text-slate-300">
+                                    <span className="font-medium truncate mr-2">
+                                      {job.customerName} {(job.phoneNumber || job.phone) && <span className="text-xs text-slate-400 dark:text-slate-500 font-normal">({formatPhoneNumber(job.phoneNumber || job.phone)})</span>}
+                                    </span>
+
+                                    <Tooltip>
+                                      <TooltipTrigger asChild>
+                                        <span className="text-[10px] text-slate-400 dark:text-slate-500 whitespace-nowrap shrink-0 cursor-help">
+                                          {job.timeElapsed || formatShortDate(job.createdAt)}
+                                        </span>
+                                      </TooltipTrigger>
+                                      <TooltipContent>
+                                        <p>{formatFullDateTime(job.createdAt)}</p>
+                                      </TooltipContent>
+                                    </Tooltip>
+                                  </div>
+                                  <div className="bg-slate-50 dark:bg-slate-800/50 p-2 rounded border border-slate-100 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300 flex flex-col gap-1">
+                                    <div><span className="font-semibold text-emerald-700 dark:text-emerald-400">[{job.serviceName || "ทั่วไป"}]</span> {job.issue || "-"}</div>
+
+                                    {/* 🌟 Add estimatedPrice display here for Main Board Jobs */}
+                                    {job.estimatedPrice && (
+                                      <div className="text-blue-600 dark:text-blue-400 font-medium">ประเมิน: ฿{job.estimatedPrice.toLocaleString()}</div>
+                                    )}
+
+                                    {(job.serialNumber || job.imei) && (
+                                      <div className="flex flex-col gap-0.5 mt-1 pt-1.5 border-t border-slate-200/60 dark:border-slate-700/60 text-[10px] text-slate-500 dark:text-slate-400">
+                                        {job.serialNumber && <div className="flex items-center gap-1.5">S/N: {job.serialNumber}</div>}
+                                        {job.imei && <div className="flex items-center gap-1.5">IMEI: {job.imei}</div>}
                                       </div>
                                     )}
                                   </div>
-
-                                  <CardTitle className="text-sm font-bold flex items-center gap-1.5 text-slate-800 dark:text-slate-200">
-                                    <Smartphone className="h-4 w-4 text-emerald-600 dark:text-emerald-500 shrink-0" />
-                                    <span className="truncate">
-                                      {job.deviceModel} {job.deviceColor && <span className="text-xs font-normal text-slate-500 dark:text-slate-400">(สี{job.deviceColor})</span>}
-                                    </span>
-                                  </CardTitle>
-                                </div>
-
-                                <DropdownMenu>
-                                  <Tooltip>
-                                    <TooltipTrigger asChild>
-                                      <div>
-                                        <DropdownMenuTrigger asChild>
-                                          <Button variant="ghost" size="icon" className="h-6 w-6 text-slate-400 dark:text-slate-500 -mr-2 -mt-2 opacity-100 group-hover:opacity-100 transition-opacity hover:bg-slate-100 dark:hover:bg-slate-800">
-                                            <MoreHorizontal className="h-4 w-4" />
-                                          </Button>
-                                        </DropdownMenuTrigger>
-                                      </div>
-                                    </TooltipTrigger>
-                                    <TooltipContent side="top">
-                                      <p>เมนูช่วยเหลือ</p>
-                                    </TooltipContent>
-                                  </Tooltip>
-                                  <DropdownMenuContent align="end" className="w-52 dark:bg-slate-900 dark:border-slate-800">
-                                    <DropdownMenuItem className="cursor-pointer dark:text-slate-300 dark:focus:bg-slate-800" onClick={() => setJobToView(job.id)}>
-                                      <ClipboardList className="mr-2 h-4 w-4 text-blue-600 dark:text-blue-400" />
-                                      รายละเอียด / ประเมินราคา
-                                    </DropdownMenuItem>
-
-                                    {col.id !== "REPAIRED" ? (
-                                      <DropdownMenuItem className="text-rose-600 dark:text-rose-400 focus:bg-rose-50 dark:focus:bg-rose-950/50 focus:text-rose-700 dark:focus:text-rose-300 cursor-pointer" onClick={() => setJobToCancel(job.id)}>
-                                        <XCircle className="mr-2 h-4 w-4" />
-                                        ยกเลิกงาน
-                                      </DropdownMenuItem>
-                                    ) : (
-                                      <DropdownMenuItem className="text-amber-600 dark:text-amber-500 focus:bg-amber-50 dark:focus:bg-amber-950/50 focus:text-amber-700 dark:focus:text-amber-400 cursor-pointer" onClick={() => handleMoveToArchive(job.id)}>
-                                        <Archive className="mr-2 h-4 w-4" />
-                                        เก็บเข้าคลังดอง
-                                      </DropdownMenuItem>
-                                    )}
-                                  </DropdownMenuContent>
-                                </DropdownMenu>
-                              </CardHeader>
-
-                              <CardContent className="p-3 pt-0 text-sm space-y-2">
-                                <div className="flex items-center justify-between text-slate-600 dark:text-slate-300">
-                                  <span className="font-medium truncate mr-2">
-                                    {job.customerName} {(job.phoneNumber || job.phone) && <span className="text-xs text-slate-400 dark:text-slate-500 font-normal">({formatPhoneNumber(job.phoneNumber || job.phone)})</span>}
-                                  </span>
-
-                                  <Tooltip>
-                                    <TooltipTrigger asChild>
-                                      <span className="text-[10px] text-slate-400 dark:text-slate-500 whitespace-nowrap shrink-0 cursor-help">
-                                        {job.timeElapsed || formatShortDate(job.createdAt)}
-                                      </span>
-                                    </TooltipTrigger>
-                                    <TooltipContent>
-                                      <p>{formatFullDateTime(job.createdAt)}</p>
-                                    </TooltipContent>
-                                  </Tooltip>
-                                </div>
-                                <div className="bg-slate-50 dark:bg-slate-800/50 p-2 rounded border border-slate-100 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300 flex flex-col gap-1">
-                                  <div><span className="font-semibold text-emerald-700 dark:text-emerald-400">[{job.serviceName || "ทั่วไป"}]</span> {job.issue || "-"}</div>
-                                  
-                                  {/* 🌟 Add estimatedPrice display here for Main Board Jobs */}
-                                  {job.estimatedPrice && (
-                                    <div className="text-blue-600 dark:text-blue-400 font-medium">ประเมิน: ฿{job.estimatedPrice.toLocaleString()}</div>
-                                  )}
-
-                                  {(job.serialNumber || job.imei) && (
-                                    <div className="flex flex-col gap-0.5 mt-1 pt-1.5 border-t border-slate-200/60 dark:border-slate-700/60 text-[10px] text-slate-500 dark:text-slate-400">
-                                      {job.serialNumber && <div className="flex items-center gap-1.5">S/N: {job.serialNumber}</div>}
-                                      {job.imei && <div className="flex items-center gap-1.5">IMEI: {job.imei}</div>}
-                                    </div>
-                                  )}
-                                </div>
-                              </CardContent>
-                              <CardFooter className="p-3 pt-0 flex gap-2">
-                                <Button
-                                  onClick={() => {
-                                    if (job.status === "REPAIRED") {
-                                      setJobToWarranty(job.id)
-                                    } else {
-                                      moveJob(job.id, job.status)
-                                    }
-                                  }}
-                                  disabled={updateJobMutation.isPending || job._isOptimistic}
-                                  className="w-full text-xs h-8 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-emerald-900/30 hover:text-emerald-700 dark:hover:text-emerald-400 hover:border-emerald-300 dark:hover:border-emerald-700/50"
-                                >
-                                  {job.status === "PENDING" && "รับเครื่องเข้าคิว"}
-                                  {job.status === "WAITING" && "เริ่มลงมือซ่อม"}
-                                  {job.status === "PROCESSING" && "ซ่อมเสร็จแล้ว"}
-                                  {job.status === "REPAIRED" && "ลูกค้ามารับแล้ว (จบงาน)"}
-                                </Button>
-                              </CardFooter>
-                            </Card>
-                          ))
+                                </CardContent>
+                                <CardFooter className="p-3 pt-0 flex gap-2">
+                                  <Button
+                                    onClick={() => {
+                                      if (locked) return
+                                      if (job.status === "REPAIRED") {
+                                        setJobToWarranty(job.id)
+                                      } else {
+                                        moveJob(job.id, job.status)
+                                      }
+                                    }}
+                                    disabled={locked}
+                                    className="w-full text-xs h-8 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-emerald-900/30 hover:text-emerald-700 dark:hover:text-emerald-400 hover:border-emerald-300 dark:hover:border-emerald-700/50"
+                                  >
+                                    {job.status === "PENDING" && "รับเครื่องเข้าคิว"}
+                                    {job.status === "WAITING" && "เริ่มลงมือซ่อม"}
+                                    {job.status === "PROCESSING" && "ซ่อมเสร็จแล้ว"}
+                                    {job.status === "REPAIRED" && "ลูกค้ามารับแล้ว (จบงาน)"}
+                                  </Button>
+                                </CardFooter>
+                              </Card>
+                            )
+                          })
                         )}
                       </div>
                     </div>
@@ -1198,14 +1389,16 @@ export function QueueBoard() {
               <Button
                 className="bg-emerald-600 hover:bg-emerald-700 text-white"
                 onClick={() => {
-                  if (jobToWarrantyData) {
+                  if (jobToWarrantyData && !isJobLocked(jobToWarrantyData)) {
                     moveJob(jobToWarrantyData.id, jobToWarrantyData.status)
                     setJobToWarranty(null)
                   }
                 }}
-                disabled={updateJobMutation.isPending}
+                disabled={jobToWarrantyData ? isJobLocked(jobToWarrantyData) : false}
               >
-                {updateJobMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : null}
+                {jobToWarrantyData && isJobLocked(jobToWarrantyData) ? (
+                  <Loader2 className="h-4 w-4 animate-spin mr-2" />
+                ) : null}
                 ยืนยันจบงาน
               </Button>
             </DialogFooter>
